@@ -1,0 +1,95 @@
+name: Fork Release (Android)
+
+# Fork-only (ronaldosegundojr/spotube). Builds a signed APK from the current branch
+# (normally `ronaldo`) and publishes it as a release on this fork.
+# Needs the secrets KEYSTORE (base64 .jks), KEYSTORE_PASSWORD, KEYSTORE_KEY_ALIAS, KEYSTORE_KEY_PASSWORD.
+on:
+    workflow_dispatch:
+        inputs:
+            flavor:
+                description: 'nightly = installs next to the official Spotube; stable = same app id as the official one (uninstall it first)'
+                type: choice
+                options:
+                    - nightly
+                    - stable
+                default: nightly
+
+permissions:
+    contents: write
+
+jobs:
+    android:
+        runs-on: ubuntu-latest
+        timeout-minutes: 120
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: Check signing secrets
+              env:
+                  KEYSTORE: ${{ secrets.KEYSTORE }}
+              run: |
+                  if [ -z "$KEYSTORE" ]; then
+                    echo "::error::Add the KEYSTORE, KEYSTORE_PASSWORD, KEYSTORE_KEY_ALIAS and KEYSTORE_KEY_PASSWORD secrets (Settings > Secrets and variables > Actions)."
+                    exit 1
+                  fi
+
+            - name: Set up JDK 21
+              uses: actions/setup-java@v6
+              with:
+                  distribution: temurin
+                  java-version: 21
+
+            - name: Set up Rust
+              uses: dtolnay/rust-toolchain@1.99.1
+
+            - name: Set up Gradle
+              uses: gradle/actions/setup-gradle@v6
+
+            - name: Make gradlew executable
+              run: chmod +x gradlew
+
+            - name: Configure Android signing
+              working-directory: composeApp
+              env:
+                  KEYSTORE: ${{ secrets.KEYSTORE }}
+                  KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+                  KEYSTORE_KEY_ALIAS: ${{ secrets.KEYSTORE_KEY_ALIAS }}
+                  KEYSTORE_KEY_PASSWORD: ${{ secrets.KEYSTORE_KEY_PASSWORD }}
+              run: |
+                  echo "$KEYSTORE" | base64 --decode > upload-keystore.jks
+                  cat >> local.properties <<PROPS
+                  release.signing.storeFile=${{ github.workspace }}/composeApp/upload-keystore.jks
+                  release.signing.storePassword=${KEYSTORE_PASSWORD}
+                  release.signing.keyAlias=${KEYSTORE_KEY_ALIAS}
+                  release.signing.keyPassword=${KEYSTORE_KEY_PASSWORD}
+                  PROPS
+
+            - name: Version
+              id: v
+              run: |
+                  BASE=$(sed -n 's/^val version = "\(.*\)"/\1/p' composeApp/build.gradle.kts)
+                  echo "version=${BASE}-ronaldo.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+            - name: Assemble APK
+              run: |
+                  if [ "${{ inputs.flavor }}" = "nightly" ]; then
+                    ./gradlew :composeApp:assembleNightlyRelease -Pnightly=true -PbuildNumber=${{ github.run_number }}
+                  else
+                    ./gradlew :composeApp:assembleStableRelease
+                  fi
+
+            - name: Rename APK
+              run: |
+                  APK_FILE=$(find composeApp/build/outputs/apk -path "*elease*" -name "*.apk" -type f | head -1)
+                  cp "$APK_FILE" "Spotube-${{ steps.v.outputs.version }}-${{ inputs.flavor }}.apk"
+
+            - name: Create release
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  VERSION: ${{ steps.v.outputs.version }}
+              run: |
+                  gh release create "v$VERSION" Spotube-*.apk \
+                      --repo "${{ github.repository }}" \
+                      --target "${{ github.sha }}" \
+                      --title "Spotube $VERSION (${{ inputs.flavor }})" \
+                      --notes "Fork build from \`${{ github.ref_name }}\` ($GITHUB_SHA): upstream release plus the fork's own pull requests. Signed with the fork's key, so it does not update the official app."
